@@ -9,6 +9,7 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "models/models.h"
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
@@ -184,6 +185,18 @@ llama_context::llama_context(
     }
 
     cparams.n_rs_seq = params.n_rs_seq;
+    cparams.dory_draft_loops = params.dory_draft_loops;
+    if (params.dory_draft_loops) {
+        if (model.arch != LLM_ARCH_DORY2) {
+            throw std::runtime_error("Dory draft requires a Dory2 model");
+        }
+        const auto & dory = static_cast<const llama_model_dory2 &>(model);
+        if (params.dory_draft_loops >= dory.n_loops || dory.n_loops > dory.max_loops) {
+            throw std::runtime_error("expected draft loops < target loops <= model maximum");
+        }
+        LLAMA_LOG_INFO("%s: Dory shared weights, draft loops = %u, target loops = %u\n",
+                       __func__, params.dory_draft_loops, dory.n_loops);
+    }
     if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
@@ -594,6 +607,18 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+        }
+
+        if (model.arch == LLM_ARCH_DORY2 && !model.no_alloc() && model.devices.size() == 1 &&
+                model.n_gpu_layers() > model.n_layer_physical() && !getenv("LLAMA_DORY_NO_PROJECTIONS")) {
+            dory_cache = static_cast<const llama_model_dory2 &>(model).make_cache(cparams.dory_draft_loops);
+            dory_input_allowed = dory_cache && params.type_k == GGML_TYPE_F16 && params.type_v == GGML_TYPE_F16 &&
+                cparams.offload_kqv && n_seq_max() == 1 && getenv("LLAMA_DORY_SHARE_INPUT") &&
+                strcmp(getenv("LLAMA_DORY_SHARE_INPUT"), "1") == 0;
+            if (dory_cache) {
+                LLAMA_LOG_INFO("%s: Dory projection cache: %.2f MiB\n", __func__,
+                               ggml_backend_buffer_get_size(dory_cache->buf.get())/1048576.0);
+            }
         }
 
         sched_reserve();
@@ -1806,7 +1831,33 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
+    if (dory_input) {
+        auto & c = *dory_input;
+        const bool verify = !cparams.dory_draft_loops;
+        if (verify ? c.armed : c.recording) {
+            const int64_t start = verify ? 0 : c.count;
+            bool ok = loras->empty() && !opt_ctx && ubatch.token && ubatch.pos && ubatch.n_seqs == 1 &&
+                ubatch.n_tokens == (verify ? c.count : 1) && start + ubatch.n_tokens <= c.capacity;
+            for (uint32_t j = 0; ok && j < ubatch.n_tokens; ++j) {
+                ok = ubatch.n_seq_id[j] == 1 && ubatch.seq_id[j][0] == 0 &&
+                     ubatch.pos[j] == c.base + start + j && (!verify || ubatch.token[j] == c.tokens[j]);
+            }
+            if (verify) {
+                c.armed = false;
+            } else if (!ok) {
+                c.recording = false;
+            }
+            if (ok) {
+                gparams.dory_input = &c;
+                gparams.dory_verify = verify;
+            }
+        }
+    }
+    if (dory_cache && loras->empty() && !opt_ctx) {
+        gparams.dory_cache = dory_cache.get();
+        gparams.dory_cached = dory_cache->ready;
+    }
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -1857,6 +1908,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (gparams.dory_input) {
+        auto & c = *gparams.dory_input;
+        if (gparams.dory_verify) {
+            if (++c.hits == 1 || c.hits % 32 == 0) {
+                LLAMA_LOG_INFO("Dory input reuse: %llu verified batches\n", (unsigned long long)c.hits);
+            }
+        } else {
+            c.tokens[c.count++] = ubatch.token[0];
+        }
+    }
+    if (gparams.dory_cache && !gparams.dory_cached) {
+        ggml_backend_sched_synchronize(sched.get());
+        dory_cache->ready = true;
+    }
     ret = GGML_STATUS_SUCCESS;
 
     return res;
@@ -4416,6 +4481,7 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.dory_draft_loops            =*/ 0,
     };
 
     return result;
@@ -4589,6 +4655,58 @@ uint32_t llama_n_ubatch(const llama_context * ctx) {
 
 uint32_t llama_n_seq_max(const llama_context * ctx) {
     return ctx->n_seq_max();
+}
+
+bool llama_context::start_dory_input(llama_context & draft, llama_pos base) {
+    if (!dory_input_allowed || !draft.dory_input_allowed || &model != &draft.model ||
+        cparams.dory_draft_loops || !draft.cparams.dory_draft_loops || !loras->empty() || !draft.loras->empty()) {
+        return false;
+    }
+    if (!dory_input) {
+        const auto & d = static_cast<const llama_model_dory2 &>(model);
+        auto c = std::make_shared<dory_input_cache>();
+        c->ctx.reset(ggml_init({(2*d.n_input+1)*ggml_tensor_overhead(), nullptr, true}));
+        if (!c->ctx) { return false; }
+        auto make = [&](int64_t dim, int cols) {
+            return ggml_new_tensor_2d(c->ctx.get(), GGML_TYPE_F32, dim, cols);
+        };
+        c->hidden = make(d.hparams.n_embd, c->capacity);
+        c->layers.resize(d.n_input);
+        for (uint32_t i = 0; i < d.n_input; ++i) {
+            auto & l = c->layers[i];
+            if (d.pattern[d.physical[i]] == '*') {
+                l.k = make(d.hparams.n_embd_k_gqa(i), c->capacity);
+                l.v = make(d.hparams.n_embd_v_gqa(i), c->capacity);
+            } else if (d.pattern[d.physical[i]] == 'M') {
+                l.r = make(d.hparams.n_embd_r(), 1);
+                l.s = make(d.hparams.n_embd_s(), 1);
+            }
+        }
+        c->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(c->ctx.get(), ggml_backend_dev_buffer_type(d.devices.front().dev)));
+        if (!c->buf) { return false; }
+        LLAMA_LOG_INFO("Dory input buffer: %.2f MiB\n", ggml_backend_buffer_get_size(c->buf.get())/1048576.0);
+        dory_input = c;
+    }
+    draft.dory_input = dory_input;
+    dory_input->base = base;
+    dory_input->count = 0;
+    dory_input->armed = false;
+    dory_input->recording = true;
+    return true;
+}
+
+bool llama_dory_input_begin(llama_context * target, llama_context * draft, llama_pos base) {
+    return target->start_dory_input(*draft, base);
+}
+
+void llama_dory_input_end(llama_context * draft, int32_t count) {
+    if (!draft || !draft->dory_input) {
+        return;
+    }
+    auto & c = *draft->dory_input;
+    c.armed = c.recording && c.count == count && count > 1;
+    c.recording = false;
+    if (c.armed) { draft->synchronize(); }
 }
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {

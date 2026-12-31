@@ -308,6 +308,10 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    bool dory_keep_draft = false;
+    bool dory_tail_ready = false;
+    int dory_limit = 0;
+    int dory_streak = 0;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -438,6 +442,9 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        dory_keep_draft = false;
+        dory_tail_ready = false;
+        dory_limit = dory_streak = 0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1238,7 +1245,7 @@ private:
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
-        const bool has_spec = has_draft || spec_mtp;
+        const bool has_spec = has_draft || spec_mtp || params.speculative.draft.dory_loops > 0;
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
@@ -1365,6 +1372,9 @@ private:
 
                 spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
                 model_dft = spec_init->model();
+                if (params_base.speculative.draft.dory_loops) {
+                    model_dft = model_tgt;
+                }
                 ctx_dft   = spec_init->context();
 
                 if (has_draft && model_dft == nullptr) {
@@ -1373,7 +1383,7 @@ private:
                 }
 
                 if (ctx_dft == nullptr) {
-                    SRV_ERR("%s", "failed to create MTP context\n");
+                    SRV_ERR("%s", "failed to create draft context\n");
                     return false;
                 }
 
@@ -1537,6 +1547,10 @@ private:
             model_dft = nullptr;
         }
 
+        if (!spec && params_base.speculative.draft.dory_loops) {
+            SRV_ERR("%s", "Dory self-draft could not initialize speculative decoding\n");
+            return false;
+        }
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
             return false;
@@ -3519,6 +3533,12 @@ private:
         return false;
     }
 
+    llama_state_seq_flags spec_checkpoint_flags() const {
+        // Only one transient snapshot per sequence and context can reside on the device.
+        return LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY |
+            (params_base.speculative.draft.dory_loops ? LLAMA_STATE_SEQ_FLAGS_ON_DEVICE : 0);
+    }
+
     void update_slots() {
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
@@ -3843,7 +3863,19 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max = slot.get_n_draft_max();
+                const auto & cfg = params_base.speculative.draft;
+                static const bool adaptive = [] {
+                    const char * value = std::getenv("LLAMA_DORY_ADAPTIVE");
+                    return value && std::string(value) == "1";
+                }();
+                if (cfg.dory_loops && adaptive && cfg.n_max > 1 && cfg.n_min <= cfg.n_max &&
+                    !slot.spec_is_replay && slot.spec_draft.empty()) {
+                    if (!slot.dory_limit) {
+                        slot.dory_limit = std::min(cfg.n_max, std::max(2, cfg.n_min));
+                    }
+                    n_draft_max = std::min(n_draft_max, slot.dory_limit);
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -3865,7 +3897,7 @@ private:
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
                         if (use_ckpt_dft) {
-                            slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                            slot.spec_ckpt.update_dft(ctx_dft, slot.id, spec_checkpoint_flags());
                         }
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
@@ -3891,6 +3923,9 @@ private:
         });
 
         // generate the actual drafts (if any)
+        const bool record_input = drafting.size() == 1 && slots.size() == 1 &&
+            params_base.speculative.draft.dory_loops &&
+            llama_dory_input_begin(ctx_tgt, ctx_dft, slots.front().spec_ckpt.pos_max + 1);
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
@@ -3907,9 +3942,26 @@ private:
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-            if (ctx_dft) {
+            // The one-slot draft has decoded the anchor and all but the last candidate.
+            // Keep this state until verification. A rejected chain restores both snapshots.
+            slot.dory_keep_draft = params_base.speculative.draft.dory_loops && slots.size() == 1 &&
+                use_ckpt_dft && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                !draft.empty() && draft.size() < llama_n_batch(ctx_tgt) &&
+                llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id) == ckpt.pos_max + (llama_pos) draft.size();
+            slot.dory_tail_ready = record_input && slot.dory_keep_draft && draft.size() <= 8;
+            if (slot.dory_tail_ready) {
+                common_batch tail(ctx_dft);
+                tail.add(draft.back(), ckpt.pos_max + 1 + (llama_pos) draft.size(), slot.id, true);
+                if (!common_speculative_process(spec.get(), tail)) {
+                    throw std::runtime_error("failed to precompute Dory draft tail");
+                }
+            }
+            if (record_input) {
+                llama_dory_input_end(ctx_dft, slot.dory_tail_ready ? (int) draft.size() + 1 : 0);
+            }
+            if (ctx_dft && !slot.dory_keep_draft) {
                 if (use_ckpt_dft) {
-                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, spec_checkpoint_flags()));
                 }
 
                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
@@ -3928,7 +3980,7 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
-                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    ckpt.update_tgt(ctx_tgt, slot.id, spec_checkpoint_flags());
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -3940,7 +3992,7 @@ private:
                 }
 
                 if (use_ckpt_dft) {
-                    ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    ckpt.update_dft(ctx_dft, slot.id, spec_checkpoint_flags());
                 }
             }
         });
@@ -4723,7 +4775,7 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        if (spec && !(slots.size() == 1 && slots.front().dory_keep_draft)) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
@@ -4928,6 +4980,23 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+                // Learn once from the original verification, never from replay
+                // or a shortened final batch. No extra logits transfer required.
+                if (slot.dory_limit && !slot.spec_is_replay && n_draft == (size_t) slot.dory_limit) {
+                    const auto & cfg = params_base.speculative.draft;
+                    const int previous = slot.dory_limit;
+                    if (n_rollback) {
+                        slot.dory_limit = std::max(std::max(1, cfg.n_min), std::min(previous - 1, (int) accepted.size()));
+                        slot.dory_streak = 0;
+                    } else if (++slot.dory_streak >= 2) {
+                        slot.dory_limit = std::min(previous + 1, cfg.n_max);
+                        slot.dory_streak = 0;
+                    }
+                    if (std::getenv("LLAMA_DORY_STATS")) {
+                        SLT_INF(slot, "Dory adaptive proposed=%d accepted=%d next=%d\n",
+                                previous, (int) accepted.size() - 1, slot.dory_limit);
+                    }
+                }
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
                 const bool use_ckpt_tgt =
@@ -4943,16 +5012,17 @@ private:
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
+                        slot.dory_keep_draft = false;
                         slot.spec_draft = std::move(accepted);
 
                         const auto & ckpt = slot.spec_ckpt;
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, spec_checkpoint_flags()));
 
                         if (slot.ctx_dft) {
-                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, spec_checkpoint_flags()));
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
@@ -4968,6 +5038,17 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
+                if (slot.dory_keep_draft) {
+                    GGML_ASSERT(accepted.size() == n_draft + 1);
+                    if (!slot.dory_tail_ready) {
+                        common_batch tail(ctx_dft);
+                        tail.add(slot.spec_draft.back(), slot.spec_ckpt.pos_max + 1 + (llama_pos) n_draft, slot.id, true);
+                        if (!common_speculative_process(spec.get(), tail)) {
+                            throw std::runtime_error("failed to commit Dory draft tail");
+                        }
+                    }
+                    slot.dory_keep_draft = false;
+                }
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
 
                 slot.spec_draft = std::move(accepted);

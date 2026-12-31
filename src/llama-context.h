@@ -19,6 +19,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+struct dory_projection_cache;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -59,6 +60,9 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+    std::shared_ptr<struct dory_input_cache> dory_input;
+    bool dory_input_allowed = false;
+    bool start_dory_input(llama_context & draft, llama_pos base);
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -433,6 +437,7 @@ private:
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
+    std::unique_ptr<dory_projection_cache> dory_cache;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;

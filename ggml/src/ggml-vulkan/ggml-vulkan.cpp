@@ -4273,6 +4273,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const uint32_t cols_per_wg = gdn_subgroup_size / lanes_per_column;
             const std::array<uint32_t, 3> wg_denoms = {1u, 1u, cols_per_wg};
 
+            // A wave32 processes one value column and two key rows per lane.
+            if (S_V == 32u) {
+                ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_k64_v32,
+                    "gated_delta_net_f32_k64_v32", gdn_len, gdn_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
+                    wg_denoms, {32u, 0u, gdn_subgroup_size, lanes_per_column, 0u, 0u, 1u}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+            }
+
             for (uint32_t kda = 0; kda < 2; kda++) {
                 for (uint32_t rep = 0; rep < 2; rep++) {
                     const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
@@ -10619,6 +10626,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_GATED_DELTA_NET:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             const uint32_t S_v = dst->src[2]->ne[0];
+            if (src0->ne[0] != S_v) {
+                return ctx->device->pipeline_gated_delta_net_k64_v32;
+            }
             const uint32_t kda = (dst->src[3]->ne[0] == (int64_t)S_v) ? 1 : 0;
             const uint32_t rep = dst->src[6] != nullptr ? 1 : 0;
             uint32_t si;
@@ -11829,7 +11839,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const uint32_t n_tokens = (uint32_t)src_v->ne[2];
     const uint32_t n_seqs   = (uint32_t)src_v->ne[3];
 
-    // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
+    // K (snapshot slot count) is an op param; state holds s0 only [S_k, S_v, H, n_seqs].
     const uint32_t K = (uint32_t)ggml_get_op_params_i32(dst, 0);
 
     const uint32_t s_off = S_v * H * n_tokens * n_seqs;
@@ -11919,7 +11929,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const uint32_t neq1 = (uint32_t)src_q->ne[1];
     const uint32_t rq3  = (uint32_t)(src_v->ne[3] / src_q->ne[3]);
 
-    const float scale = 1.0f / sqrtf((float)S_v);
+    const float scale = 1.0f / sqrtf((float)src_q->ne[0]);
     const vk_op_gated_delta_net_push_constants pc = {
         H, n_tokens, n_seqs, s_off,
         sq1, sq2, sq3,
@@ -17752,6 +17762,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_GATED_DELTA_NET:
             {
                 const uint32_t S_v = op->src[2]->ne[0];
+                if (op->src[0]->ne[0] != S_v &&
+                    (op->src[0]->ne[0] != 64 || S_v != 32 || op->src[3]->ne[0] != 1 || op->src[6] != nullptr ||
+                     getenv("GGML_VK_DISABLE_GDN_K64_V32") != nullptr)) {
+                    return false;
+                }
                 if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
                     return false;
                 }

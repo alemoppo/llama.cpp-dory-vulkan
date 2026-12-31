@@ -908,6 +908,10 @@ struct llm_graph_params {
     llm_graph_cb cb;
 
     llm_graph_result * res;
+    struct dory_projection_cache * dory_cache = nullptr;
+    struct dory_input_cache * dory_input = nullptr;
+    bool dory_verify = false;
+    bool dory_cached = false;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -978,6 +982,8 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            dory_cache == other.dory_cache && dory_cached == other.dory_cached &&
+            dory_input == other.dory_input && dory_verify == other.dory_verify &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&

@@ -436,6 +436,7 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+        uint32_t dory_draft_loops; // 0 uses the full model
     };
 
     struct llama_model_tensor_override {
@@ -588,6 +589,9 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
+    // Experimental single-slot Dory draft/verify transaction.
+    LLAMA_API bool llama_dory_input_begin(struct llama_context * target, struct llama_context * draft, llama_pos base);
+    LLAMA_API void llama_dory_input_end(struct llama_context * draft, int32_t count);
 
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);

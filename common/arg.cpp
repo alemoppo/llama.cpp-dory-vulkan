@@ -957,6 +957,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
+    if (params.speculative.draft.dory_loops) {
+        auto & spec = params.speculative;
+        if (spec.has_dft() || spec.has_synth() || spec.draft.n_max < 1 ||
+            (!spec_types_is_default(params) && spec.types != std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE})) {
+            throw std::invalid_argument("Dory self-draft needs draft-simple, a positive draft length and no separate draft model");
+        }
+        spec.types = { COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE };
+    }
     if (!params.kv_overrides.empty()) {
         params.kv_overrides.emplace_back();
         params.kv_overrides.back().key[0] = 0;
@@ -4219,6 +4227,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE"));
 
+    add_opt(common_arg(
+        {"--spec-dory-loops"}, "N",
+        "experimental Dory2 self-draft with shared weights (1-3, below target loop count)",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 3) {
+                throw std::invalid_argument("expected 1-3 draft loops");
+            }
+            params.speculative.draft.dory_loops = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--spec-draft-n-max"}, "N",
         string_format("number of tokens to draft for speculative decoding (default: %d)", params.speculative.draft.n_max),

@@ -15461,6 +15461,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
+    for (int nt : {3, 9, 12, 192, 1536}) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 96, 32, nt, 1, 1, false, false, false, false, false, false, -1.0f, 64));
+    }
     for (bool keep : { true, false }) {
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep));
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  2, 3, 3, false, 4, keep));

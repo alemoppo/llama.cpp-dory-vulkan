@@ -169,6 +169,33 @@ struct llm_build_rwkv7_base : public llm_graph_context {
 // models
 //
 
+struct dory_input_cache {
+    static constexpr int capacity = 9;
+    struct layer { ggml_tensor * k = nullptr, * v = nullptr, * r = nullptr, * s = nullptr; };
+    ggml_context_ptr ctx;
+    ggml_backend_buffer_ptr buf;
+    std::vector<layer> layers;
+    ggml_tensor * hidden = nullptr;
+    llama_token tokens[capacity];
+    llama_pos base = 0;
+    int64_t count = 0;
+    bool recording = false, armed = false;
+    uint64_t hits = 0;
+};
+
+struct dory_projection_cache {
+    struct layer {
+        ggml_tensor * scale = nullptr;
+        ggml_tensor * beta = nullptr;
+        ggml_tensor * gate = nullptr;
+        ggml_tensor * adapter = nullptr;
+    };
+    ggml_context_ptr ctx;
+    ggml_backend_buffer_ptr buf;
+    std::vector<layer> layers;
+    bool ready = false;
+};
+
 struct llama_model_dory2 : public llama_model_base {
     llama_model_dory2(const llama_model_params & params) : llama_model_base(params) {}
 
@@ -184,6 +211,10 @@ struct llama_model_dory2 : public llama_model_base {
     };
 
     uint32_t n_input = 0, n_recurrent = 0, n_output = 0, n_loops = 0;
+    std::unique_ptr<dory_projection_cache> make_cache(uint32_t draft_loops) const;
+    bool uses_layer(uint32_t il, uint32_t draft_loops) const {
+        return draft_loops == 0 || il < n_input + draft_loops*n_recurrent || il >= n_input + n_loops*n_recurrent;
+    }
     uint32_t n_cond = 0, max_loops = 0, adapter_rank = 0;
     bool input_mixing = false;
     std::string pattern;
@@ -204,6 +235,9 @@ struct llama_model_dory2 : public llama_model_base {
 
     struct graph : public llm_build_delta_net_base {
         const llama_model_dory2 & model;
+        dory_projection_cache * projections;
+        dory_input_cache * shared;
+        ggml_tensor * column = nullptr;
 
         graph(const llama_model_dory2 & model, const llm_graph_params & params);
         ggml_tensor * build_linear(const linear & layer, ggml_tensor * cur);

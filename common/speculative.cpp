@@ -219,6 +219,7 @@ struct common_speculative_impl {
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
     common_params_speculative_draft params;
+    llama_sampler_ptr dory_greedy;
 
     common_batch batch;
 
@@ -295,6 +296,20 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             SPC_ERR("n_seq mismatch: %d != %d\n", n_seq, llama_n_seq_max(ctx_dft));
 
             throw std::runtime_error("the draft model number of sequences is incompatible with the speculative n_seq");
+        }
+        if (this->params.dory_loops && n_seq == 1 && this->params.backend_sampling &&
+                !this->params.probabilistic && this->params.p_min == 0.0f) {
+            dory_greedy.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+            llama_sampler_chain_add(dory_greedy.get(), llama_sampler_init_greedy());
+            if (!llama_set_sampler(ctx_dft, 0, dory_greedy.get())) {
+                dory_greedy.reset();
+            }
+        }
+    }
+
+    ~common_speculative_impl_draft_simple() override {
+        if (dory_greedy) {
+            llama_set_sampler(params.ctx_dft, 0, nullptr);
         }
     }
 
@@ -405,22 +420,25 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
                 auto * smpl = smpls[seq_id].get();
 
-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_batch, true);
+                // A greedy draft needs only the token ID, not a host copy of every logit.
+                const llama_token backend_id = dory_greedy ? llama_get_sampled_token_ith(ctx_dft, i_batch) : LLAMA_TOKEN_NULL;
+                const llama_token id_sampled = backend_id != LLAMA_TOKEN_NULL ? backend_id :
+                    common_sampler_sample(smpl, ctx_dft, i_batch, true);
                 ++i_batch;
 
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                const auto * cur_p = backend_id == LLAMA_TOKEN_NULL ? common_sampler_get_candidates(smpl, true) : nullptr;
 
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                for (int k = 0; cur_p && k < std::min(3, (int) cur_p->size); ++k) {
                     SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                             seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
                 }
 
                 // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                const llama_token id = !cur_p || dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                if (cur_p && cur_p->data[0].p < params.p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -435,6 +453,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 result.push_back(id);
 
                 if (dp.result_q) {
+                    GGML_ASSERT(cur_p);
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
@@ -3256,7 +3275,11 @@ common_speculative_init_result::common_speculative_init_result(
     cparams.ctx_other = ctx_tgt;
 
     std::string model_path;
-    if (has_draft) {
+    if (params.speculative.draft.dory_loops) {
+        cparams.dory_draft_loops = params.speculative.draft.dory_loops;
+        cparams.ctx_other = nullptr;
+        pimpl->context.reset(llama_init_from_model(model_tgt, cparams));
+    } else if (has_draft) {
         model_path = params.speculative.draft.mparams.path;
         LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
 
