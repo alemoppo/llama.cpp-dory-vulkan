@@ -46,3 +46,33 @@ The configured minimum and maximum still apply.
 `LLAMA_DORY_ADAPTIVE=1` keeps the original policy, which starts at two
 and can shrink to one. Unset the variable to use a fixed maximum.
 Set `LLAMA_DORY_STATS=1` to log the proposed, accepted and next lengths.
+
+## Experimental single-slot server options
+
+`LLAMA_DORY_ALIGNED_CHECKPOINTS=1` places Dory2 text checkpoints on
+microbatch boundaries. Use `--ctx-checkpoints 2 -b 2048 -ub 512` and
+`cache_prompt=true` for a conversation with a long shared prefix. This
+can reuse fewer tokens than the default checkpoint policy. It reduces
+changes in prompt batching when restoring recurrent state.
+
+`LLAMA_DORY_AUTO=1` enables two heuristics for greedy Dory drafting:
+
+- For text requests without token probabilities, skip drafting for prompts
+  of at least 1024 tokens when the prompt is at least five times the positive
+  generation limit. Use either no
+  checkpoints or aligned checkpoints. To use this with prompt caching,
+  enable aligned checkpoints, set `--cache-ram 0` and omit `--slot-save-path`.
+  Keep the current mode when a matching checkpoint covers at least 1024
+  tokens of the prompt. Changing modes discards the old prefix.
+- For uncached text requests without token probabilities, switch to direct
+  decoding after three restores in the last six completed draft rounds.
+  The switch lasts until the request ends. This also applies when the local
+  aligned cache is enabled and the prompt is shorter than one microbatch.
+
+`LLAMA_DORY_ALIGN_KV=1` limits a draft so that verification stays inside
+one 256-row KV block. This avoids changing the attention split for earlier
+queries in the batch. Use with `GGML_VK_DORY_STABLE=1` and one slot.
+
+These settings default to off. These thresholds were tested with Q5_K_M on
+an RX 6600. Compare token IDs with your own direct baseline before relying
+on the settings for a different workload.

@@ -309,6 +309,10 @@ struct server_slot {
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     bool dory_keep_draft = false;
+    bool dory_direct = false;
+    bool dory_prompt_direct = false; // persists across requests until the prompt is cleared
+    bool dory_watch_replay = false;
+    uint32_t dory_replays = 0;
     bool dory_tail_ready = false;
     int dory_limit = 0;
     bool dory_wide = false;
@@ -401,6 +405,7 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+        dory_prompt_direct = false;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -444,6 +449,9 @@ struct server_slot {
 
         spec_is_replay = false;
         dory_keep_draft = false;
+        dory_direct = false;
+        dory_watch_replay = false;
+        dory_replays = 0;
         dory_tail_ready = false;
         dory_limit = dory_streak = 0;
         dory_wide = false;
@@ -583,7 +591,7 @@ struct server_slot {
     }
 
     bool can_speculate() const {
-        return !!spec;
+        return spec && !dory_direct;
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
@@ -689,7 +697,7 @@ struct server_slot {
 
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
-            if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
+            if ((dory_direct && !dory_prompt_direct) || task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
                 prompt_clear();
             }
 
@@ -1049,6 +1057,7 @@ public:
     //  - when not in sleeping state
     //  - and, with thread-safe APIs (e.g., tokenizer calls)
     llama_model * model_tgt = nullptr;
+    bool dory_aligned_checkpoints = false;
 
     mtmd_context * mctx = nullptr;
     mtmd_helper_cap mtmd_cap = {};
@@ -1659,6 +1668,11 @@ private:
         }
 
         model_name = server_get_model_name(params_base);
+        const char * aligned = std::getenv("LLAMA_DORY_ALIGNED_CHECKPOINTS");
+        char architecture[64] = {};
+        dory_aligned_checkpoints = aligned && std::string(aligned) == "1" && slots.size() == 1 &&
+            llama_model_meta_val_str(model_tgt, "general.architecture", architecture, sizeof(architecture)) > 0 &&
+            std::string(architecture) == "dory2";
 
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
@@ -2095,6 +2109,45 @@ private:
 
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+
+        // Avoid draft prefill for long prompts with a small decode budget.
+        static const bool dory_auto = [] {
+            const char * value = std::getenv("LLAMA_DORY_AUTO");
+            return value && std::string(value) == "1";
+        }();
+        const bool local_cache = dory_aligned_checkpoints && params_base.n_ctx_checkpoints > 0 &&
+            !prompt_cache && params_base.slot_save_path.empty() && !task.tokens.has_mtmd;
+        const bool auto_eligible = dory_auto && spec && params_base.speculative.draft.dory_loops &&
+            slots.size() == 1 && task.type == SERVER_TASK_TYPE_COMPLETION && !task.tokens.has_mtmd &&
+            !task.is_child() && !task.is_parent() && task.params.sampling.temp == 0.0f &&
+            task.params.sampling.n_probs == 0;
+        const bool route_prompt = auto_eligible && (params_base.n_ctx_checkpoints == 0 || dory_aligned_checkpoints) &&
+            (!task.params.cache_prompt || local_cache) && slot.n_predict_max > 0 && task.tokens.size() >= 1024;
+        slot.dory_direct = route_prompt && task.tokens.size() / 5 >= (size_t) slot.n_predict_max;
+        // Keep a useful checkpoint instead of reprocessing the same prefix when the budget changes.
+        if (route_prompt && task.params.cache_prompt && slot.dory_direct != slot.dory_prompt_direct &&
+                !slot.prompt.checkpoints.empty()) {
+            const auto prefix = slot.prompt.tokens.get_common_prefix(task.tokens);
+            for (const auto & checkpoint : slot.prompt.checkpoints) {
+                if (checkpoint->n_tokens >= 1024 && checkpoint->n_tokens <= (int64_t) prefix &&
+                        checkpoint->n_tokens < (int64_t) task.tokens.size()) {
+                    slot.dory_direct = slot.dory_prompt_direct;
+                    break;
+                }
+            }
+        }
+        // A target-only checkpoint has no valid draft state. Never reuse it across modes.
+        if (slot.dory_prompt_direct != slot.dory_direct) {
+            slot.prompt_clear();
+        }
+        slot.dory_prompt_direct = slot.dory_direct && task.params.cache_prompt;
+        // A short prompt cannot supply a full aligned checkpoint. On fallback
+        // discard the incomplete draft state at release, as for uncached requests.
+        const bool no_checkpoint = local_cache && task.tokens.size() < llama_n_ubatch(ctx_tgt);
+        slot.dory_watch_replay = auto_eligible && !slot.dory_direct && (!task.params.cache_prompt || no_checkpoint);
+        if (slot.dory_direct) {
+            SLT_INF(slot, "Dory direct prefill: prompt=%zu limit=%d\n", task.tokens.size(), slot.n_predict_max);
+        }
 
         slot.task = std::make_unique<const server_task>(std::move(task));
 
@@ -2767,9 +2820,10 @@ private:
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        // stash the draft's speculative state with the checkpoint
-        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        if (!slot.dory_direct) {
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -3867,6 +3921,17 @@ private:
 
                 int n_draft_max = slot.get_n_draft_max();
                 const auto & cfg = params_base.speculative.draft;
+                // A verification batch has one KV extent. Keep it in the anchor's
+                // 256-row block so attention uses the same split as sequential decode.
+                static const bool align_kv = [] {
+                    const char * value = std::getenv("LLAMA_DORY_ALIGN_KV");
+                    return value && std::string(value) == "1";
+                }();
+                if (align_kv && cfg.dory_loops && slots.size() == 1 && n_draft_max > 0 &&
+                        slot.spec_draft.empty() && !slot.spec_is_replay) {
+                    const auto pos = slot.prompt.tokens.pos_next();
+                    n_draft_max = std::min(n_draft_max, 255 - int(pos % 256));
+                }
                 static const int adaptive = [] {
                     const char * value = std::getenv("LLAMA_DORY_ADAPTIVE");
                     const std::string mode = value ? value : "";
@@ -4223,6 +4288,12 @@ private:
                                 n_past = 0;
                             }
 
+                            // Generated tokens can match the new prompt but have different batch boundaries.
+                            if (dory_aligned_checkpoints && params_base.n_ctx_checkpoints > 0 &&
+                                    n_batch % n_ubatch == 0 && !input_tokens.has_mtmd && n_decision_first < 0 &&
+                                    slot.alora_invocation_start < 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+                                n_past -= n_past % n_ubatch;
+                            }
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
@@ -4288,7 +4359,7 @@ private:
 
                                     // restore the context checkpoint
                                     if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-                                        !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                        (!slot.dory_direct && !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY))) {
                                         if (cur.id_task != -1) {
                                             GGML_ABORT("failed to restore context checkpoint\n");
                                         }
@@ -4297,7 +4368,9 @@ private:
                                         reuse = {};
                                     } else {
                                         // restore the draft's speculative state
-                                        common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        if (!slot.dory_direct) {
+                                            common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        }
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
@@ -4404,7 +4477,7 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && (!slot.dory_direct || slot.dory_prompt_direct);
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -4418,6 +4491,10 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
+
+                    const bool align_checkpoint = do_checkpoint && dory_aligned_checkpoints &&
+                        n_batch % n_ubatch == 0 && !input_tokens.has_mtmd && slot.task->decision.label_pos.empty() &&
+                        slot.alora_invocation_start < 0;
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
@@ -4519,7 +4596,13 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        if (align_checkpoint) {
+                            // Preserve the microbatch boundaries of a full prompt evaluation.
+                            const auto pos = slot.prompt.n_tokens();
+                            if (pos % n_ubatch == 0 && slot.task->n_tokens() - pos <= n_ubatch) {
+                                break;
+                            }
+                        } else if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -4533,7 +4616,7 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
+                        if (do_checkpoint && !align_checkpoint) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
@@ -4607,6 +4690,10 @@ private:
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
+                    if (align_checkpoint && (n_tokens_start % n_ubatch != 0 ||
+                            (!slot.prompt.checkpoints.empty() && slot.prompt.checkpoints.back()->n_tokens == n_tokens_start))) {
+                        do_checkpoint = false;
+                    }
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                     }
@@ -4779,7 +4866,7 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec && !(slots.size() == 1 && slots.front().dory_keep_draft)) {
+        if (spec && !(slots.size() == 1 && (slots.front().dory_keep_draft || slots.front().dory_direct))) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
@@ -5072,6 +5159,19 @@ private:
             size_t n_accepted = ids.size() - 1;
             if (slot.spec_is_replay && n_accepted > 0) {
                 n_accepted--;
+            }
+            if (slot.dory_watch_replay) {
+                // Count completed rounds, including a rejected chain only after its replay.
+                slot.dory_replays = ((slot.dory_replays << 1) | uint32_t(slot.spec_is_replay)) & 0x3fu;
+                uint32_t bits = slot.dory_replays;
+                int restores = 0;
+                for (; bits; bits &= bits - 1) {
+                    ++restores;
+                }
+                if (restores >= 3) {
+                    slot.dory_direct = true;
+                    SLT_INF(slot, "Dory direct after %d recent restores\n", restores);
+                }
             }
             slot.spec_is_replay = false;
 
