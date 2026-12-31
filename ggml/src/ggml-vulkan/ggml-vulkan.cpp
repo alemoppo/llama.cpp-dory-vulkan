@@ -7580,6 +7580,15 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 }
 
+// Use consistent dispatch for single-token and short Dory batches on RDNA2.
+static bool ggml_vk_dory_stable(const vk_device & device) {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_VK_DORY_STABLE");
+        return value && strcmp(value, "1") == 0;
+    }();
+    return enabled && device->architecture == vk_device_architecture::AMD_RDNA2;
+}
+
 static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_t n, uint32_t k, ggml_type src0_type) {
     if (device->mmvq_mode == 1) {
         return true;
@@ -7591,6 +7600,11 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     // using MMVQ is only a win on Intel.
     bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL;
     if (src0_type == GGML_TYPE_Q6_K && !mmvq_q6) {
+        return false;
+    }
+
+    // Avoid quantizing the adapter input only when verifying multiple tokens.
+    if (k == 256 && m == 3072 && n <= 8 && ggml_vk_dory_stable(device)) {
         return false;
     }
 
@@ -9286,7 +9300,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Fold several query tokens into one GQA row tile, so each K/V block is loaded once per gqa_tok tokens
     uint32_t gqa_tok = 1;
     static const bool disable_qtok_fold = getenv("GGML_VK_FA_QTOK_FOLD_DISABLE") != nullptr;
-    if (!disable_qtok_fold && gqa_ratio > 1 && neq1 > 1 && !use_sparse) {
+    const bool stable_gqa = neq1 <= 8 && neq3 == 1 && gqa_ratio == 3 && neq2 == 24 && HSK == 128 && HSV == 128 &&
+                            !use_sparse && ggml_vk_dory_stable(ctx->device);
+    if (!disable_qtok_fold && !stable_gqa && gqa_ratio > 1 && neq1 > 1 && !use_sparse) {
         vk_fa_tuning_params fold_params = tuning_params;
         bool fold_pays = true;
         if (tuning_params.path == FA_SCALAR) {
@@ -9492,6 +9508,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // Match the shader's per-split block count so no split is empty.
         const uint32_t per_blocks = CEIL_DIV(total_blocks, split_k);
         split_k = CEIL_DIV(total_blocks, per_blocks);
+    } else if (stable_gqa) {
+        // Keep the same KV partition and reduction order as a single query.
+        split_k = std::max(1u, shader_core_count * 2 / (workgroups_y * workgroups_z));
     } else if (gqa_ratio > 1 && workgroups_x <= Br) {
         split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
     } else if (gqa_ratio <= 1) {
@@ -13935,7 +13954,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             cgraph->nodes[next_node_idx]->type == GGML_TYPE_F32 &&
             node->type == GGML_TYPE_F32 &&
             ggml_nrows(cgraph->nodes[next_node_idx]) == 1 &&
-            ctx->device->add_rms_fusion && !ctx->device->disable_fusion) {
+            // Partial sums change the reduction order only for single-row decode.
+            ctx->device->add_rms_fusion && !ctx->device->disable_fusion &&
+            !(node->ne[0] == 3072 && ggml_vk_dory_stable(ctx->device))) {
             uint32_t size = ggml_vk_rms_partials_size(ctx, cgraph->nodes[node_idx]);
             ctx->do_add_rms_partials_offset_calculation = true;
             if (ctx->prealloc_size_add_rms_partials_offset + size <= ctx->prealloc_size_add_rms_partials) {
