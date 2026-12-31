@@ -311,6 +311,7 @@ struct server_slot {
     bool dory_keep_draft = false;
     bool dory_tail_ready = false;
     int dory_limit = 0;
+    bool dory_wide = false;
     int dory_streak = 0;
     std::mt19937 spec_synth_rng;
 
@@ -445,6 +446,7 @@ struct server_slot {
         dory_keep_draft = false;
         dory_tail_ready = false;
         dory_limit = dory_streak = 0;
+        dory_wide = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -3865,14 +3867,16 @@ private:
 
                 int n_draft_max = slot.get_n_draft_max();
                 const auto & cfg = params_base.speculative.draft;
-                static const bool adaptive = [] {
+                static const int adaptive = [] {
                     const char * value = std::getenv("LLAMA_DORY_ADAPTIVE");
-                    return value && std::string(value) == "1";
+                    const std::string mode = value ? value : "";
+                    return mode == "2" ? 2 : mode == "1" ? 1 : 0;
                 }();
                 if (cfg.dory_loops && adaptive && cfg.n_max > 1 && cfg.n_min <= cfg.n_max &&
                     !slot.spec_is_replay && slot.spec_draft.empty()) {
                     if (!slot.dory_limit) {
-                        slot.dory_limit = std::min(cfg.n_max, std::max(2, cfg.n_min));
+                        slot.dory_wide = adaptive == 2;
+                        slot.dory_limit = std::min(cfg.n_max, std::max(slot.dory_wide ? 4 : 2, cfg.n_min));
                     }
                     n_draft_max = std::min(n_draft_max, slot.dory_limit);
                 }
@@ -4985,7 +4989,16 @@ private:
                 if (slot.dory_limit && !slot.spec_is_replay && n_draft == (size_t) slot.dory_limit) {
                     const auto & cfg = params_base.speculative.draft;
                     const int previous = slot.dory_limit;
-                    if (n_rollback) {
+                    if (slot.dory_wide) {
+                        // Keep four proposals until a long run of full accepts.
+                        if (n_rollback) {
+                            slot.dory_limit = std::min(cfg.n_max, std::max(4, cfg.n_min));
+                            slot.dory_streak = 0;
+                        } else if (previous < cfg.n_max && ++slot.dory_streak >= 6) {
+                            slot.dory_limit = previous + 1;
+                            slot.dory_streak = 0;
+                        }
+                    } else if (n_rollback) {
                         slot.dory_limit = std::max(std::max(1, cfg.n_min), std::min(previous - 1, (int) accepted.size()));
                         slot.dory_streak = 0;
                     } else if (++slot.dory_streak >= 2) {

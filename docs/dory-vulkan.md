@@ -34,3 +34,15 @@ when logits are close. One sensitive prompt (JSON string):
 This setting can change direct output compared with the default backend.
 It does not guarantee bitwise determinism or equivalence across devices,
 drivers, context lengths or model quantizations.
+
+## Adaptive draft length
+
+Set `LLAMA_DORY_ADAPTIVE=2` before starting the server to try a wider
+adaptive draft. With the example above it starts at four proposals, grows
+to five after six consecutive fully accepted rounds, and returns to four
+on rejection. Replay and shortened final batches do not update the policy.
+The configured minimum and maximum still apply.
+
+`LLAMA_DORY_ADAPTIVE=1` keeps the original policy, which starts at two
+and can shrink to one. Unset the variable to use a fixed maximum.
+Set `LLAMA_DORY_STATS=1` to log the proposed, accepted and next lengths.
