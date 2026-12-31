@@ -313,6 +313,8 @@ struct server_slot {
     bool dory_prompt_direct = false; // persists across requests until the prompt is cleared
     bool dory_watch_replay = false;
     uint32_t dory_replays = 0;
+    int64_t dory_round_start_us = 0;
+    size_t dory_round_proposed = 0;
     bool dory_tail_ready = false;
     int dory_limit = 0;
     bool dory_wide = false;
@@ -452,6 +454,8 @@ struct server_slot {
         dory_direct = false;
         dory_watch_replay = false;
         dory_replays = 0;
+        dory_round_start_us = 0;
+        dory_round_proposed = 0;
         dory_tail_ready = false;
         dory_limit = dory_streak = 0;
         dory_wide = false;
@@ -2141,10 +2145,15 @@ private:
             slot.prompt_clear();
         }
         slot.dory_prompt_direct = slot.dory_direct && task.params.cache_prompt;
-        // A short prompt cannot supply a full aligned checkpoint. On fallback
-        // discard the incomplete draft state at release, as for uncached requests.
-        const bool no_checkpoint = local_cache && task.tokens.size() < llama_n_ubatch(ctx_tgt);
+        // A checkpoint must precede the last prompt token. One full microbatch
+        // still has no aligned prefix that leaves a token to evaluate.
+        const bool no_checkpoint = local_cache && task.tokens.size() <= llama_n_ubatch(ctx_tgt);
         slot.dory_watch_replay = auto_eligible && !slot.dory_direct && (!task.params.cache_prompt || no_checkpoint);
+        if (spec && params_base.speculative.draft.dory_loops && std::getenv("LLAMA_DORY_STATS")) {
+            SLT_INF(slot, "Dory route: prompt=%zu limit=%d cache=%d direct=%d watch_replay=%d\n",
+                    task.tokens.size(), slot.n_predict_max, int(task.params.cache_prompt),
+                    int(slot.dory_direct), int(slot.dory_watch_replay));
+        }
         if (slot.dory_direct) {
             SLT_INF(slot, "Dory direct prefill: prompt=%zu limit=%d\n", task.tokens.size(), slot.n_predict_max);
         }
@@ -3137,6 +3146,22 @@ private:
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
+                            // Cancellation runs between batches. Save a completed target-only
+                            // prompt batch before the next iteration would create its checkpoint.
+                            if (dory_aligned_checkpoints && slot.state == SLOT_STATE_PROCESSING_PROMPT &&
+                                    slot.dory_prompt_direct && slot.dory_direct && slot.task->params.cache_prompt &&
+                                    params_base.n_ctx_checkpoints > 0 && !prompt_cache && params_base.slot_save_path.empty() &&
+                                    slot.task->decision.label_pos.empty() && slot.alora_invocation_start < 0) {
+                                const auto n = slot.prompt.n_tokens();
+                                const auto ub = llama_n_ubatch(ctx_tgt);
+                                const auto mem = llama_get_memory(ctx_tgt);
+                                const auto pos_max = llama_memory_seq_pos_max(mem, slot.id);
+                                if (n > 0 && n < slot.task->n_tokens() && n % ub == 0 &&
+                                        llama_n_batch(ctx_tgt) % ub == 0 && pos_max == n - 1 &&
+                                        (slot.prompt.checkpoints.empty() || slot.prompt.checkpoints.back()->n_tokens < n)) {
+                                    create_checkpoint(slot, 0, llama_memory_seq_pos_min(mem, slot.id), pos_max);
+                                }
+                            }
                             slot.release();
                             break;
                         }
@@ -3960,6 +3985,9 @@ private:
                     } else {
                         GGML_ASSERT(slot.spec_i_batch.empty());
 
+                        if (cfg.dory_loops && slots.size() == 1 && std::getenv("LLAMA_DORY_STATS")) {
+                            slot.dory_round_start_us = ggml_time_us();
+                        }
                         slot.spec_ckpt.update_pos(
                                 slot.prompt.n_tokens(),
                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
@@ -4007,6 +4035,12 @@ private:
             auto & ckpt  = slot.spec_ckpt;
 
             slot.stats.n_draft_tokens += draft.size();
+            if (slot.dory_round_start_us) {
+                slot.dory_round_proposed = draft.size();
+                if (draft.empty()) {
+                    slot.dory_round_start_us = 0;
+                }
+            }
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -4289,9 +4323,10 @@ private:
                             }
 
                             // Generated tokens can match the new prompt but have different batch boundaries.
-                            if (dory_aligned_checkpoints && params_base.n_ctx_checkpoints > 0 &&
+                            const bool require_prompt_checkpoint = dory_aligned_checkpoints && params_base.n_ctx_checkpoints > 0 &&
                                     n_batch % n_ubatch == 0 && !input_tokens.has_mtmd && n_decision_first < 0 &&
-                                    slot.alora_invocation_start < 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+                                    slot.alora_invocation_start < 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
+                            if (require_prompt_checkpoint) {
                                 n_past -= n_past % n_ubatch;
                             }
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
@@ -4352,7 +4387,10 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                // An aligned live sequence can end in generated tokens. Only prompt
+                                // checkpoints have the same batch boundaries as a fresh prefill.
+                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min,
+                                        require_prompt_checkpoint);
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
@@ -5159,6 +5197,13 @@ private:
             size_t n_accepted = ids.size() - 1;
             if (slot.spec_is_replay && n_accepted > 0) {
                 n_accepted--;
+            }
+            if (slot.dory_round_start_us) {
+                // Include checkpoint and replay time. Count the original draft once.
+                const int64_t elapsed = ggml_time_us() - slot.dory_round_start_us;
+                SLT_INF(slot, "Dory round: proposed=%zu accepted=%zu verified=%zu replay=%d elapsed_us=%" PRId64 "\n",
+                        slot.dory_round_proposed, n_accepted, ids.size(), int(slot.spec_is_replay), elapsed);
+                slot.dory_round_start_us = 0;
             }
             if (slot.dory_watch_replay) {
                 // Count completed rounds, including a rejected chain only after its replay.

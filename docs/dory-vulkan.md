@@ -53,21 +53,34 @@ Set `LLAMA_DORY_STATS=1` to log the proposed, accepted and next lengths.
 microbatch boundaries. Use `--ctx-checkpoints 2 -b 2048 -ub 512` and
 `cache_prompt=true` for a conversation with a long shared prefix. This
 can reuse fewer tokens than the default checkpoint policy. It reduces
-changes in prompt batching when restoring recurrent state.
+changes in prompt batching when restoring recurrent state. Only saved
+prompt checkpoints are eligible. Live state after token-by-token generation
+can differ from a fresh prompt evaluation even at a microbatch boundary.
+If a local Auto request starts in Direct mode and is canceled during
+prefill, the server can keep a completed aligned prompt batch for the next
+request. Cancellation still waits for the current batch. No background
+prefill is started by the server.
 
 `LLAMA_DORY_AUTO=1` enables two heuristics for greedy Dory drafting:
 
 - For text requests without token probabilities, skip drafting for prompts
   of at least 1024 tokens when the prompt is at least five times the positive
-  generation limit. Use either no
-  checkpoints or aligned checkpoints. To use this with prompt caching,
+  generation limit. Use either no checkpoints or aligned checkpoints.
+  To use this with prompt caching,
   enable aligned checkpoints, set `--cache-ram 0` and omit `--slot-save-path`.
   Keep the current mode when a matching checkpoint covers at least 1024
   tokens of the prompt. Changing modes discards the old prefix.
 - For uncached text requests without token probabilities, switch to direct
   decoding after three restores in the last six completed draft rounds.
   The switch lasts until the request ends. This also applies when the local
-  aligned cache is enabled and the prompt is shorter than one microbatch.
+  aligned cache is enabled and the prompt fits in one microbatch, including
+  exactly 512 tokens with `-ub 512`.
+
+The server does not infer a generation limit from the expected response
+length. An unlimited request or a very large `max_tokens` value can prevent
+the initial direct selection. A nonzero temperature disables both heuristics.
+`Dory direct prefill` confirms an initial direct selection, while
+`Dory direct after` indicates a switch during generation.
 
 `LLAMA_DORY_ALIGN_KV=1` limits a draft so that verification stays inside
 one 256-row KV block. This avoids changing the attention split for earlier
@@ -76,3 +89,33 @@ queries in the batch. Use with `GGML_VK_DORY_STABLE=1` and one slot.
 These settings default to off. These thresholds were tested with Q5_K_M on
 an RX 6600. Compare token IDs with your own direct baseline before relying
 on the settings for a different workload.
+
+## Manual regression checks
+
+The following command starts local servers sequentially. Run it only on an
+idle GPU. It requires Python 3, a Vulkan server built from the same sources
+and a new output directory. In PowerShell:
+
+```powershell
+python scripts/dory-regression.py --server .\llama-server.exe --model .\Dory2.0-4B-Q5_K_M.gguf --out .\dory-results --long --batch 1024 --skip-standard
+```
+
+The script compares greedy token IDs against uncached Direct at four loops.
+It covers 511/512/513 and 1023/1024 tokens, regeneration, mode switches and
+a rejection-heavy prompt. It checks fallback eligibility separately from
+actual fallback. A different model may not trigger the rejection case.
+`--long` adds three synthetic conversation turns with 1024 forced tokens
+per answer, reusing the reference token history verbatim. It also checks
+a continuation after generation ends on a 1024-token live state. It compares
+aligned and standard checkpoints against full evaluation. Use `--batch 1024`
+to change the logical batch size while keeping the microbatch at 512.
+Remove `--skip-standard` to include the unaligned control, which can diverge
+from the reference on Dory2. A mismatch in any enabled profile stops
+the run; the raw responses, commands and logs remain in the output directory.
+
+With `LLAMA_DORY_STATS=1`, `Dory route` reports the initial choice and
+`watch_replay` flag. `Dory round` reports the original proposal count,
+accepted proposals, verified tokens including the target token, replay
+status and elapsed microseconds. The timer includes draft and verification
+work plus any replay, before streaming or stop handling. Use these logs for
+diagnosis; logging can affect throughput.
