@@ -3148,8 +3148,12 @@ private:
                         if (slot.task && slot.task->id == task.id_target) {
                             // Cancellation runs between batches. Save a completed target-only
                             // prompt batch before the next iteration would create its checkpoint.
+                            const bool target_only = (slot.dory_prompt_direct && slot.dory_direct) ||
+                                (!spec && !ctx_dft && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                 !slot.task->tokens.has_mtmd && !slot.task->is_child() && !slot.task->is_parent() &&
+                                 !slot.task->is_stateless());
                             if (dory_aligned_checkpoints && slot.state == SLOT_STATE_PROCESSING_PROMPT &&
-                                    slot.dory_prompt_direct && slot.dory_direct && slot.task->params.cache_prompt &&
+                                    target_only && slot.task->params.cache_prompt &&
                                     params_base.n_ctx_checkpoints > 0 && !prompt_cache && params_base.slot_save_path.empty() &&
                                     slot.task->decision.label_pos.empty() && slot.alora_invocation_start < 0) {
                                 const auto n = slot.prompt.n_tokens();

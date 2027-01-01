@@ -18,6 +18,14 @@ $env:LLAMA_DORY_SHARE_INPUT = "1"
 .\llama-server.exe -m .\Dory2.0-4B-Q5_K_M.gguf -dev Vulkan0 -ngl 99 -np 1 -c 4096 -fa on -ctk f16 -ctv f16 --spec-dory-loops 1 --spec-draft-n-max 5
 ```
 
+For faster scalar prefill on the RX 6600, also set
+`$env:GGML_VK_DORY_PREFILL = "1"` before launching. This requires
+`GGML_VK_DORY_STABLE=1`. It selects four rows instead of eight for dense
+single-sequence 24:8 attention with 128-wide heads, at least 64 queries
+and effective F16 keys and values. This includes Q8 caches converted
+to F16 for attention. Small rounding differences can change greedy
+continuations. Unset the prefill option and restart for the V26 dispatch.
+
 For a direct reference, omit both `--spec-*` options and keep the same stability
 setting. To revert, unset the environment variables and restart the server.
 

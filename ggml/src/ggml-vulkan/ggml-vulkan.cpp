@@ -9326,6 +9326,19 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
+    // On RDNA2 eight rows per thread slow down scalar Dory prefill at KV >= 1024.
+    // Keep the original subgroup size, column partition and decode path.
+    static const bool dory_prefill = [] {
+        const char * value = getenv("GGML_VK_DORY_PREFILL");
+        return value && strcmp(value, "1") == 0;
+    }();
+    if (dory_prefill && ggml_vk_dory_stable(ctx->device) &&
+        tuning_params.path == FA_SCALAR && tuning_params.row_split == 1 && tuning_params.block_rows == 8 &&
+        neq1 >= 64 && neq2 == 24 && neq3 == 1 && nek2 == 8 && nev2 == 8 && HSK == 128 && HSV == 128 &&
+        k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 && !use_sparse && !bias_bins) {
+        tuning_params.block_rows = 4;
+    }
+
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
     const uint32_t q_stride_eff = gqa_ratio > 1 ? (uint32_t)(nbq2 / ggml_type_size(q->type)) : q_stride;
     uint32_t k_stride = (uint32_t)(nbk1 / ggml_type_size(k->type));
