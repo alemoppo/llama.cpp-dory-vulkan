@@ -105,8 +105,13 @@ idle GPU. It requires Python 3, a Vulkan server built from the same sources
 and a new output directory. In PowerShell:
 
 ```powershell
-python scripts/dory-regression.py --server .\llama-server.exe --model .\Dory2.0-4B-Q5_K_M.gguf --out .\dory-results --long --batch 1024 --skip-standard
+python scripts/dory-regression.py --server .\llama-server.exe --model .\Dory2.0-4B-Q5_K_M.gguf --out .\dory-results --long --batch 1024 --skip-standard --prefill 1
 ```
+
+The script uses the same prefill setting for all servers, including uncached Direct.
+`--prefill` overrides `GGML_VK_DORY_PREFILL` and defaults to `1` when the variable is unset.
+Use `--prefill 0` with a separate output directory to test the V26 dispatch.
+Each `*-command.json` records the selected setting.
 
 The script compares greedy token IDs against uncached Direct at four loops.
 It covers 511/512/513 and 1023/1024 tokens, regeneration, mode switches and

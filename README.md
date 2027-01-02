@@ -1,5 +1,27 @@
 # llama.cpp
 
+## Dory 2.0 Vulkan fork - V27.2
+
+This fork adds experimental Dory2 tuning for AMD RDNA2. See the [Dory Vulkan guide](docs/dory-vulkan.md) for PowerShell examples, cache settings, speculative decoding and regression checks.
+
+V27.2 initializes padded query rows, limits shared-memory reads to initialized slots and removes duplicate scalar Flash Attention writes. The regression script now records the selected `--prefill` setting. To enable optimized prefill in the server, set both `GGML_VK_DORY_STABLE=1` and `GGML_VK_DORY_PREFILL=1` before launch.
+
+### RX 6600 results
+
+Windows, Radeon RX 6600 8 GB, Dory 2.0 4B Q5_K_M, four loops, one slot, greedy decoding and no prompt reuse. Rates are in tokens per second.
+
+| Input + output tokens | KV cache | Batch / microbatch | Prefill | Generation |
+|---|---|---|---:|---:|
+| 8,192 + 128 | F16 | 1024 / 512 | 244.67 | 25.50 |
+| 32,768 + 128 | F16 | 1024 / 512 | 188.47 | 20.99 |
+| 99,968 + 32 | Q8_0 | 512 / 128 | 98.79 | 16.81 |
+
+The 8k row reports medians of three runs. The other rows are single runs. The 100k synthetic retrieval test recovered the requested code and matched all 32 output token IDs from V27.1. Time to first token was 1,011.92 seconds. Available VRAM can affect long-context performance.
+
+On this GPU, all 876 supported standard Flash Attention cases with 128-wide heads and 60 additional Dory cases passed. Five unsupported cases were skipped. All 19 regression comparisons matched uncached Direct decoding. The RX 6600 uses the scalar path; the CM1 changes were checked with SPIR-V validation only.
+
+## Upstream llama.cpp
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">

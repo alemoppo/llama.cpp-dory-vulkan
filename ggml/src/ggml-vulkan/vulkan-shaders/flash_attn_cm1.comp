@@ -106,10 +106,13 @@ void main() {
 
     if (LIMIT_OCCUPANCY_SHMEM > 0) {
         // Runtime-dependent index, otherwise RADV forwards the store and drops the array
-        const uint32_t li = (gl_WorkGroupID.x * gl_WorkGroupSize.x + tid) % LIMIT_OCCUPANCY_SHMEM;
+        const uint32_t base = gl_WorkGroupID.x * gl_WorkGroupSize.x;
+        const uint32_t li = (base + tid) % LIMIT_OCCUPANCY_SHMEM;
         occupancy_limiter[li] = vec4(tid);
         barrier();
-        const uint32_t lr = (li + 1) % LIMIT_OCCUPANCY_SHMEM;
+        // Wrap within the slots written by this workgroup.
+        const uint32_t next_tid = (tid + 1) % gl_WorkGroupSize.x;
+        const uint32_t lr = (base + next_tid) % LIMIT_OCCUPANCY_SHMEM;
         if (occupancy_limiter[lr] == vec4(99999.0)) {
             data_ov4[0] = D_TYPEV4(occupancy_limiter[lr]);
         }
@@ -159,12 +162,12 @@ void main() {
         [[unroll]] for (uint32_t idx = 0; idx < Br * HSK / 4; idx += gl_WorkGroupSize.x) {
             uint32_t d = (idx + tid) % (HSK / 4);
             uint32_t r = (idx + tid) / (HSK / 4);
-            if (r < Br && d < HSK / 4 &&
-                i * Br + r < N) {
-                if (GQA_TOK > 1) {
-                    if (row_valid(r)) {
-                        Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[(row_tok(r) * p.nb01 + (row_head(r) * p.nb02 + iq3 * p.nb03) / 4) / 4 + d] * p.scale);
-                    }
+            if (r < Br) {
+                // Cooperative loads cover the full tile, including padded rows.
+                if (i * Br + r >= N || (GQA_TOK > 1 && !row_valid(r))) {
+                    Qf[r * qstride + d] = FLOAT_TYPEV4(0);
+                } else if (GQA_TOK > 1) {
+                    Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[(row_tok(r) * p.nb01 + (row_head(r) * p.nb02 + iq3 * p.nb03) / 4) / 4 + d] * p.scale);
                 } else {
                     Qf[r * qstride + d] = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
                 }

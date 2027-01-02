@@ -24,7 +24,8 @@ def server(args, mode):
     url = f"http://127.0.0.1:{port}"
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("LLAMA_ARG_", "LLAMA_DORY_", "GGML_VK_"))}
-    settings = dict(GGML_VK_DORY_STABLE="1", GGML_VK_MAX_NODES_PER_SUBMIT="256")
+    settings = dict(GGML_VK_DORY_STABLE="1", GGML_VK_DORY_PREFILL=args.prefill,
+                    GGML_VK_MAX_NODES_PER_SUBMIT="256")
     if mode in ("auto", "aligned"):
         settings["LLAMA_DORY_ALIGNED_CHECKPOINTS"] = "1"
     cmd = [str(args.server.resolve()), "-m", str(args.model.resolve()),
@@ -144,11 +145,16 @@ def main():
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--device", default="Vulkan0")
+    parser.add_argument("--prefill", choices=("0", "1"), default=os.getenv("GGML_VK_DORY_PREFILL", "1"),
+                        help="Use optimized RDNA2 prefill (1, default) or V26 dispatch (0)")
     parser.add_argument("--batch", type=int, choices=(512, 1024, 2048), default=2048)
     parser.add_argument("--skip-standard", action="store_true",
                         help="Omit the unaligned checkpoint control from the long suite")
     parser.add_argument("--long", action="store_true")
     args = parser.parse_args()
+    if args.prefill not in ("0", "1"):
+        parser.error("GGML_VK_DORY_PREFILL must be 0 or 1")
+    print("GGML_VK_DORY_PREFILL=" + args.prefill, flush=True)
     args.out.mkdir(parents=True, exist_ok=False)
     cases = []
     run(args, "reference", cases)
