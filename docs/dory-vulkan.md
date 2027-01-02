@@ -1,5 +1,8 @@
 # Dory2 on Vulkan (RDNA2)
 
+License and provenance references for the Dori 2.0 package are in
+[dory-distribution.md](dory-distribution.md).
+
 `GGML_VK_DORY_STABLE=1` enables experimental dispatch settings for short Dory2
 verification batches on AMD RDNA2. Set it before starting the process. It is
 disabled by default. Use a dedicated process: the backend matches operation

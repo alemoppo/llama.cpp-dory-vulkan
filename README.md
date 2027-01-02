@@ -2,7 +2,7 @@
 
 ## Dory 2.0 Vulkan fork - V27.2
 
-This fork adds experimental Dory2 tuning for AMD RDNA2. See the [Dory Vulkan guide](docs/dory-vulkan.md) for PowerShell examples, cache settings, speculative decoding and regression checks.
+This fork adds experimental Dory2 tuning for AMD RDNA2. See the [Dory Vulkan guide](docs/dory-vulkan.md) for PowerShell examples, cache settings, speculative decoding and regression checks. License and provenance references for the Dori 2.0 package, including the OpenMDW-1.1 model notice and the bundled runtime DLL notices, are collected in [Dori distribution notices](docs/dory-distribution.md).
 
 V27.2 initializes padded query rows, limits shared-memory reads to initialized slots and removes duplicate scalar Flash Attention writes. The regression script now records the selected `--prefill` setting. To enable optimized prefill in the server, set both `GGML_VK_DORY_STABLE=1` and `GGML_VK_DORY_PREFILL=1` before launch.
 
