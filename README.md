@@ -20,6 +20,19 @@ The 8k row reports medians of three runs. The other rows are single runs. The 10
 
 On this GPU, all 876 supported standard Flash Attention cases with 128-wide heads and 60 additional Dory cases passed. Five unsupported cases were skipped. All 19 regression comparisons matched uncached Direct decoding. The RX 6600 uses the scalar path; the CM1 changes were checked with SPIR-V validation only.
 
+### 8k comparison with the original Dory2 implementation
+
+The baseline is the [Dory2-compatible shan18/llama.cpp snapshot](https://github.com/shan18/llama.cpp/commit/c7a2009584dce855eb7dece379010e89f1ceb521) this fork started from. The [official llama.cpp revision checked](https://github.com/ggml-org/llama.cpp/blob/610098d6cded3f00155b54007287156aff629ab2/src/llama-arch.cpp) did not register the `dory2` architecture.
+
+| Metric | Dory2 baseline | V27.2 | Change |
+|---|---:|---:|---:|
+| Prefill (tokens/s) | 98.10 | 242.88 | +147.6% (2.48x) |
+| Generation (tokens/s) | 9.05 | 25.33 | +179.9% (2.80x) |
+| Time to first token (s) | 83.51 | 33.74 | -59.6% |
+| Total request time (s) | 97.78 | 38.75 | -60.4% |
+
+These are medians from a separate comparison on the same RX 6600, with three interleaved runs per build after warm-up. Both Vulkan Release builds used the same 8,192-token prompt, F16 cache, 1024 / 512 batch and microbatch, and direct greedy decoding without prompt reuse. All six runs produced the same 128 token IDs. The percentages apply only to this 8k workload.
+
 ## Upstream llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
